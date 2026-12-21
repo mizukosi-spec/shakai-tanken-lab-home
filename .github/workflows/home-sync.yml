@@ -1,0 +1,315 @@
+name: 学校版から家庭版を自動更新
+on:
+  schedule:
+    - cron: '11,26,41,56 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: home-sync
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    outputs:
+      publish: ${{ steps.sync.outputs.publish }}
+      version: ${{ steps.sync.outputs.version }}
+      digest: ${{ steps.sync.outputs.digest }}
+      head: ${{ steps.sync.outputs.head }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Read public school release and prepare safe home files
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'mizukosi-spec/shakai-tanken-lab-home'
+          git clone --depth 1 --branch main --single-branch 'https://github.com/mizukosi-spec/shakai-tanken-lab.git' "$RUNNER_TEMP/school"
+          git -C "$RUNNER_TEMP/school" rev-parse HEAD
+          cat > "$RUNNER_TEMP/sync_home.py" <<'PYTHON'
+          from pathlib import Path
+          import hashlib, html.parser, json, os, re, shutil, subprocess, sys, tempfile, threading, http.server, functools
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def replace(s, a, b, count=None):
+              n=s.count(a)
+              require(n>0 and (count is None or n==count), 'Unexpected school source structure: '+a[:80])
+              return s.replace(a,b)
+
+          def cut(s,a,b,new):
+              require(s.count(a)==1, 'Unknown gate start: '+a[:80])
+              i=s.index(a); j=s.index(b,i+len(a))
+              return s[:i]+new+s[j:]
+
+          def read(src,name):
+              require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*',name), 'Unsafe path')
+              p=src/name
+              require(p.is_file() and not p.is_symlink(), 'Missing/unsafe source file '+name)
+              return p.read_text(encoding='utf-8')
+
+          def ver(s, pattern):
+              m=re.search(pattern,s)
+              require(m is not None, 'Version not found')
+              return m[1]
+
+          def parts(v):
+              require(re.fullmatch(r'\d+\.\d+(?:\.\d+)?',v), 'Invalid version')
+              return tuple(map(int,v.split('.')))+(0,)*(3-len(v.split('.')))
+
+          def remove_firebase(s):
+              return cut(s,'/* Firebase Realtime Database: only lesson state; never send learning records or names. */','</script>','')
+
+          def kanji(s):
+              s=remove_firebase(s)
+              s=cut(s,'// Lesson status is supplied only by Firebase.','let renameIndex=null;',"""// 家庭版：授業の承認・時間制限・学校の通信とは独立。
+          function classCanLearn(){return true;}
+          function classIsLive(){return true;}
+          function refreshClassGate(){startClassGate();}
+          function startClassGate(){
+           $('classGate').hidden=true;
+           $('appShell').hidden=false;$('appShell').inert=false;
+           $('classLive').textContent='家庭版';
+           if(isSelectable(state.active))renderHome();else renderProfiles();
+          }
+ 
+          """)
+              s=replace(s,'kanji-world-v1','kanji-world-home-v1')
+              s=replace(s,'https://mizukosi-spec.github.io/kanji-island/','https://mizukosi-spec.github.io/kanji-island-home/')
+              s=replace(s,r'/\/kanji-island\/(?:index\.html)?$/',r'/\/kanji-island-home\/(?:index\.html)?$/')
+              s=replace(s,'<title>かんじワールド</title>','<title>かんじワールド 家庭版</title>',1)
+              s=replace(s,'<section id="classGate"','<section hidden id="classGate"',1)
+              return s.replace('SCHOOL_MODE','NAMED_PROFILE_MODE')
+
+          def aichi(s):
+              s=remove_firebase(s)
+              s=cut(s,'/* Firebase classroom access gate; no learner data is sent. */','function findSpawn(t)',"""/* 家庭版：授業の承認・時間制限・学校の通信とは独立。 */
+          let classroomLocked=false;
+          function classroomInert(){
+           for(const el of document.querySelectorAll('header,main,footer'))el.inert=profileOpen;
+           $('profileOverlay').inert=false;
+          }
+          function classroomTick(){return true;}
+          function classroomKey(){return false;}
+          function classroomStart(){
+           classroomLocked=false;classroomInert();
+           $('classroomOverlay').hidden=true;$('classroomTimer').hidden=true;
+           if(!profileOpen)mainCanvas.focus({preventScroll:true});
+          }
+          function classroomCheck(){classroomStart();}
+
+          """)
+              s=replace(s,'aichiRPG_','aichiRPG_home_')
+              s,n=re.subn(r'<title>(.*?)</title>',lambda m:'<title>'+m[1]+' 家庭版</title>',s,count=1)
+              require(n==1,'Missing Aichi title')
+              s=replace(s,'<h1>あいち冒険記</h1>','<h1>あいち冒険記 家庭版</h1>',1)
+              s=replace(s,'<div id="classroomOverlay"','<div hidden id="classroomOverlay"',1)
+              return s.replace('授業利用許可の確認が必要','家庭版・時間制限なし')
+
+          def social_gate(s):
+              start="(()=>{\n'use strict';"
+              require(start in s, 'Unknown social gate')
+              s=s[s.index(start):]
+              s=replace(s,"shakai-tanken-lab-v1","shakai-tanken-lab-home-v1")
+              s=replace(s,"function canPlay(){return !storageError&&!foreignWrite&&!!player&&phase==='open'&&!!lesson&&Date.now()<lesson.expiresAt&&performance.now()-checkedAt<LEASE_MS&&!document.hidden}","function canPlay(){return !storageError&&!foreignWrite&&!!player&&!document.hidden}",1)
+              s=replace(s,"function isOpen(){return !storageError&&!foreignWrite&&phase==='open'&&!!lesson&&Date.now()<lesson.expiresAt&&performance.now()-checkedAt<LEASE_MS&&!document.hidden}","function isOpen(){return !storageError&&!foreignWrite}",1)
+              s=cut(s," if(!isOpen()){\n  const why="," if(!player){","")
+              s=cut(s,"function validLesson(x)","async function request(url)","")
+              s=cut(s,"async function check(){","function switchPlayer(){","async function check(){refreshUI();}\n")
+              s=cut(s,"document.addEventListener('visibilitychange',()=>{if(document.hidden)","init();","document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshUI()});\nwindow.addEventListener('pageshow',()=>refreshUI());\n")
+              s=cut(s,"window.FirebaseClassroom?.watch(","})();","")
+              s=replace(s,"社会科たんけんラボ<small>","社会科たんけんラボ 家庭版<small>",1)
+              s=s.replace("授業の開始を確認してね。","名前を確認してね。").replace("先生に相談して","保護者に相談して")
+              s=replace(s,"// Firebase Realtime Database is the sole lesson authority.","// 家庭版：学校の授業管理には接続しない。",1)
+              s=replace(s,"const REFRESH_MS=5000, LEASE_MS=15000;\n","",1)
+              return replace(s,"phase='checking', lesson=null, checkedAt=0, pending=null, ","",1)
+
+          class Dependencies(html.parser.HTMLParser):
+              def __init__(self,source):
+                  super().__init__(); self.files=set(); self.feed(source)
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  ref=a.get('src') if tag=='script' else a.get('href') if tag=='link' and a.get('rel')=='stylesheet' else None
+                  if ref is not None:
+                      require(re.fullmatch(r'(?:questions|[a-z0-9]+(?:-[a-z0-9]+)*-v[0-9]+(?:-[0-9]+)?)\.(?:js|css)',ref), 'Unrecognized dependency '+ref[:100])
+                      require(not re.match(r'(?i)(?:teacher|admin|classroom|firebase|secret|save|backup)(?:-|\.)',ref), 'School-only dependency')
+                      self.files.add(ref)
+
+          def social(src):
+              idx=read(src,'index.html'); deps=Dependencies(idx).files
+              version_json=read(src,'version.json'); vdata=json.loads(version_json)
+              v=ver(vdata['version'],r'^Ver\.(\d+\.\d+(?:\.\d+)?)$')
+              build=vdata['build']; require(type(build)==int and build>0,'Invalid build')
+              gate='school-v'+v.replace('.','-')+'.js'; app='app-v'+v.replace('.','-')+'.js'
+              require({x for x in deps if re.match(r'school-v.*\.js$',x)}=={gate},'School index and version.json disagree')
+              raw_gate=read(src,gate)
+              require(int(ver(raw_gate,r'const BUILD=(\d+),'))==build,'School build mismatch')
+              require('Ver.'+v+'</small>' in raw_gate and "src.src='"+app+"'" in raw_gate,'School gate version mismatch')
+              raw_app=read(src,app)
+              require('Ver.'+v+'</small>' in raw_app,'App and manifest versions disagree')
+              out={name:read(src,name) for name in sorted(deps) if name!=gate}
+              out[gate]=social_gate(raw_gate)
+              out[app]=replace(raw_app,'社会科<br>たんけんラボ','社会科<br>たんけんラボ 家庭版',1)
+              idx=replace(idx,'<title>社会科たんけんラボ</title>','<title>社会科たんけんラボ 家庭版</title>',1)
+              idx=replace(idx,'授業とプレイヤーの確認','プレイヤーの確認',1)
+              idx=replace(idx,'授業の開始を確認しています…','家庭版を準備しています…',1)
+              out.update({'index.html':idx,'version.json':version_json})
+              return v,out
+
+          FORBIDDEN=re.compile(r'firebase|classroom\.json|class-status\.json|teacher\.html|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AIzaSy[A-Za-z0-9_-]{20,}|https://mizukosi-spec\.github\.io/(?:kanji-island|aichi-adventure|shakai-tanken-lab)/',re.I)
+          def validate(name,s):
+              require(not FORBIDDEN.search(s), 'School configuration or restricted content in '+name)
+              chunks=[s] if name.endswith('.js') else re.findall(r'<script\b[^>]*>(.*?)</script>',s,re.S|re.I) if name.endswith('.html') else []
+              with tempfile.TemporaryDirectory() as d:
+                  js=Path(d)/'check.js'
+                  for chunk in chunks:
+                      js.write_text(chunk,encoding='utf-8')
+                      subprocess.run(['node','--check',str(js)],check=True,stdout=subprocess.DEVNULL)
+
+          def transform(kind,src,home):
+              if kind=='kanji-island':
+                  raw=read(src,'index.html')
+                  v=ver(raw,r"RELEASE_VERSION='([^']+)'")
+                  old=ver(read(home,'index.html'),r"RELEASE_VERSION='([^']+)'")
+                  require(int(ver(raw,r'RELEASE_BUILD=(\d+)'))>=int(ver(read(home,'index.html'),r'RELEASE_BUILD=(\d+)')),'Build downgrade')
+                  out={'index.html':kanji(raw)}
+              elif kind=='aichi-adventure':
+                  out={}; versions=set(); oldversions=set()
+                  for name in ['index.html','pc.html']:
+                      raw=read(src,name)
+                      versions.add(ver(raw,r"PROFILE_VERSION='([^']+)'"))
+                      oldversions.add(ver(read(home,name),r"PROFILE_VERSION='([^']+)'"))
+                      out[name]=aichi(raw)
+                  require(len(versions)==len(oldversions)==1,'Mobile and PC versions disagree')
+                  v=versions.pop(); old=oldversions.pop()
+              elif kind=='shakai-tanken-lab':
+                  v,out=social(src)
+                  existing=json.loads(read(home,'version.json'))
+                  old=ver(existing['version'],r'^Ver\.(\d+\.\d+(?:\.\d+)?)$')
+                  require(json.loads(out['version.json'])['build']>=existing['build'],'Build downgrade')
+              else: raise RuntimeError('Unknown app')
+              require(parts(v)>=parts(old),'Refusing older school release')
+              for name,s in out.items():
+                  validate(name,s)
+              return v,out
+
+          def digest(out):
+              h=hashlib.sha256()
+              for name,s in sorted(out.items()):
+                  h.update(name.encode()+b'\0'+s.encode()+b'\0')
+              return h.hexdigest()
+
+          # Headless browser smoke test: isolated synthetic name, never real localStorage.
+          def smoke(kind,site,version):
+              chrome=shutil.which('google-chrome') or shutil.which('chromium')
+              require(chrome,'Chrome unavailable')
+              checks={
+              'kanji-island':"""const f=q('#playerForm');if(!started&&visible(f)){q('#playerInput').value='CI家庭確認';q('#playerGrade').value='4';started=true;f.requestSubmit()}if(started&&q('#classGate').hidden&&!q('#appShell').inert&&q('#screen').innerText.includes('CI家庭確認'))ok()""",
+              'aichi-adventure':"""if(!started&&visible(q('#profileNew'))){q('#profileNew').click();started=true}if(started===true&&visible(q('#profileForm'))){q('#profileNameInput').value='CI家庭確認';started=2;q('#profileForm').requestSubmit()}if(started===2&&q('#profileOverlay').hidden&&q('#classroomOverlay').hidden&&q('#profileTop').innerText.includes('CI家庭確認'))ok()""",
+              'shakai-tanken-lab':"""const f=q('#school-name-form');if(!started&&visible(f)){q('#school-name').value='CI家庭確認';started=true;f.requestSubmit()}if(started&&q('#school-gate').hidden&&!q('#app').inert&&q('#app').innerText.includes('CI家庭確認'))ok()"""
+              }
+              injection="""<script>(()=>{let started=false;const q=s=>document.querySelector(s),visible=e=>!!e&&e.getClientRects().length>0;function ok(){document.documentElement.setAttribute('data-home-sync-test','ok')}setInterval(()=>{try{"""+checks[kind]+"""}catch(e){}},150)})();</script>"""
+              with tempfile.TemporaryDirectory() as tmp:
+                  tmp=Path(tmp); test=tmp/'site'; shutil.copytree(site,test)
+                  entries=['index.html','pc.html'] if kind=='aichi-adventure' else ['index.html']
+                  handler=functools.partial(http.server.SimpleHTTPRequestHandler,directory=str(test))
+                  server=http.server.ThreadingHTTPServer(('127.0.0.1',0),handler)
+                  threading.Thread(target=server.serve_forever,daemon=True).start()
+                  try:
+                      for i,name in enumerate(entries):
+                          s=read(test,name); require('</body>' in s,'Missing body end')
+                          p=test/('smoke-'+name)
+                          p.write_text(s.replace('</body>',injection+'</body>',1),encoding='utf-8')
+                          result=subprocess.run([chrome,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking','--no-first-run','--virtual-time-budget=15000','--dump-dom','--user-data-dir='+str(tmp/('profile'+str(i))),f'http://127.0.0.1:{server.server_port}/{p.name}'],capture_output=True,timeout=120)
+                          require(result.returncode==0 and re.search(rb'<html\b[^>]*\bdata-home-sync-test="ok"',result.stdout),'Browser startup/profile test failed: '+name)
+                          print('Browser smoke OK:',name,version)
+                  finally: server.shutdown()
+
+          def run():
+              kind,src,home,site=sys.argv[1:5]
+              src,home,site=map(Path,(src,home,site))
+              v,out=transform(kind,src,home)
+              d=digest(out)
+              marker=home/'.home-sync-published'
+              marked=marker.read_text().strip() if marker.is_file() else ''
+              changed=[n for n,s in out.items() if not (home/n).is_file() or (home/n).read_bytes()!=s.encode()]
+              publish=bool(changed) or marked!=d or os.environ.get('GITHUB_EVENT_NAME') in ['push','workflow_dispatch']
+              site.mkdir(parents=True,exist_ok=False)
+              for name,s in out.items(): (site/name).write_text(s,encoding='utf-8')
+              # Older already-sanitized application scripts/styles remain available to cached clients.
+              if kind=='shakai-tanken-lab':
+                  for p in home.iterdir():
+                      if p.name in out or p.is_symlink() or not p.is_file(): continue
+                      if re.fullmatch(r'(?:questions|[a-z0-9]+(?:-[a-z0-9]+)*-v[0-9]+(?:-[0-9]+)?)\.(?:js|css)',p.name):
+                          s=p.read_text(); require(not FORBIDDEN.search(s),'Unsafe retained asset '+p.name)
+                          shutil.copyfile(p,site/p.name)
+              if publish:
+                  smoke(kind,site,v)
+                  for name in changed: (home/name).write_text(out[name],encoding='utf-8')
+                  if changed:
+                      subprocess.run(['git','add','--',*changed],cwd=home,check=True)
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+                  print('publish='+str(publish).lower(), 'version='+v,'digest='+d,sep='\n',file=f)
+              print(v, 'changed files:',len(changed), 'publish:',publish)
+
+          if __name__=='__main__': run()
+          PYTHON
+          python3 "$RUNNER_TEMP/sync_home.py" 'shakai-tanken-lab' "$RUNNER_TEMP/school" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/home-site"
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m '学校版から家庭版を自動更新'
+            git push origin HEAD:main
+          fi
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Upload verified static page
+        if: steps.sync.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/home-site
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - name: Verify prepared commit remains latest
+        shell: bash
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)"
+      - name: Deploy verified home edition
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Record successful deployment
+        shell: bash
+        env:
+          PUBLISHED_DIGEST: ${{ needs.prepare.outputs.digest }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$PUBLISHED_DIGEST" > .home-sync-published
+          git add -- .home-sync-published
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m '家庭版の公開成功を記録'
+            git push origin HEAD:main
+          fi
