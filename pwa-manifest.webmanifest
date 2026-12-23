@@ -1,0 +1,25 @@
+{
+  "name": "社会科たんけんラボ（家庭版）",
+  "short_name": "たんけんラボ",
+  "id": "/shakai-tanken-lab-home/index.html",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "lang": "ja",
+  "background_color": "#f4f7ef",
+  "theme_color": "#173e43",
+  "icons": [
+    {
+      "src": "pwa-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "pwa-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
