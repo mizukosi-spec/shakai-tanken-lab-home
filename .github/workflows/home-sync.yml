@@ -119,6 +119,15 @@ jobs:
               start="(()=>{\n'use strict';"
               require(start in s, 'Unknown social gate')
               s=s[s.index(start):]
+              # School-only forced-update gate was added after the initial home converter.
+              forced='/* 学校版共通・強制自動更新 v1（家庭版URLでは実行しない） */'
+              if forced in s:
+                  require(s.count(forced)==1,'Unexpected forced-update marker')
+                  i=s.index(forced); j=s.rfind('})();')
+                  require(i<j and 'school-update.json' in s[i:j] and 'installSchoolAutoUpdate({id:"shakai-tanken-lab"' in s[i:j],'Unrecognized forced-update gate')
+                  s=s[:i]+s[j:]
+              check='window.SchoolUpdateAllowed?.()!==false&&'
+              if check in s: s=replace(s,check,'',2)
               s=replace(s,"shakai-tanken-lab-v1","shakai-tanken-lab-home-v1")
               s=replace(s,"function canPlay(){return !storageError&&!foreignWrite&&!!player&&phase==='open'&&!!lesson&&Date.now()<lesson.expiresAt&&performance.now()-checkedAt<LEASE_MS&&!document.hidden}","function canPlay(){return !storageError&&!foreignWrite&&!!player&&!document.hidden}",1)
               s=replace(s,"function isOpen(){return !storageError&&!foreignWrite&&phase==='open'&&!!lesson&&Date.now()<lesson.expiresAt&&performance.now()-checkedAt<LEASE_MS&&!document.hidden}","function isOpen(){return !storageError&&!foreignWrite}",1)
@@ -145,7 +154,16 @@ jobs:
                       self.files.add(ref)
 
           def social(src):
-              idx=read(src,'index.html'); deps=Dependencies(idx).files
+              idx=read(src,'index.html')
+              marker='<!-- school-holiday-gate v1.0: school pages only -->'
+              if marker in idx:
+                  require(idx.count(marker)==1,'Unexpected holiday gate count')
+                  i=idx.index(marker); j=idx.index('</script>',i)+len('</script>')
+                  require('schoolHoliday.json' in idx[i:j] and 'schoolHolidayGate' in idx[i:j],'Unrecognized holiday gate')
+                  idx=idx[:i]+idx[j:]
+              # Remove only the known school cache-busting query, never arbitrary dependencies.
+              idx=re.sub(r'(src="school-v[0-9]+(?:-[0-9]+)+\.js)\?schoolRevision=[0-9]+(")',r'\1\2',idx)
+              deps=Dependencies(idx).files
               version_json=read(src,'version.json'); vdata=json.loads(version_json)
               v=ver(vdata['version'],r'^Ver\.(\d+\.\d+(?:\.\d+)?)$')
               build=vdata['build']; require(type(build)==int and build>0,'Invalid build')
@@ -159,6 +177,13 @@ jobs:
               out={name:read(src,name) for name in sorted(deps) if name!=gate}
               out[gate]=social_gate(raw_gate)
               out[app]=replace(raw_app,'社会科<br>たんけんラボ','社会科<br>たんけんラボ 家庭版',1)
+              # Retain the return-to-home-portal link when the school version has it.
+              portal='("https://mizukosi-spec.github.io/nanzan-learning-"+(location.hostname==="mizukosi-spec.github.io"?(location.pathname.split("/")[1]||"").endsWith("-home")?"home":"school":"school")+"/")'
+              if portal in out[app]:
+                  out[app]=replace(out[app],portal,'"https://mizukosi-spec.github.io/nanzan-learning-home/"',1)
+              for filename, content in out.items():
+                  require(not re.search(r'SchoolUpdateAllowed|SchoolUpdateCheck|installSchoolAutoUpdate|schoolHolidayGate|schoolHoliday\.json|school-update\.json|schoolRevision|nanzan-learning-school/',content,re.I),'School-only gate remained in '+filename)
+
               idx=replace(idx,'<title>社会科たんけんラボ</title>','<title>社会科たんけんラボ 家庭版</title>',1)
               idx=replace(idx,'授業とプレイヤーの確認','プレイヤーの確認',1)
               idx=replace(idx,'授業の開始を確認しています…','家庭版を準備しています…',1)
