@@ -238,7 +238,23 @@ jobs:
               kind,src,home,site=sys.argv[1:5]
               src,home,site=map(Path,(src,home,site))
               v,out=transform(kind,src,home)
-              d=digest(out)
+              # PWA metadata belongs only to the home release. Keep it on every sync.
+              pwa_files=['pwa-worker.js', 'pwa-icon-192.png', 'pwa-icon-512.png', 'pwa-install.html', 'pwa-install.js', 'pwa-manifest.webmanifest', 'pwa-offline.html', 'pwa-register.js', 'pwa-style.css']
+              for filename in out:
+                  if filename in ('index.html','pc.html'):
+                      manifest='pwa-manifest-mobile.webmanifest' if kind=='aichi-adventure' and filename=='index.html' else 'pwa-manifest.webmanifest'
+                      marker='<!-- 家庭版PWA v1.0 -->'
+                      require(marker not in out[filename], 'Unexpected existing PWA metadata')
+                      tags='\n'+marker+'<link rel="manifest" href="'+manifest+'"><link rel="icon" href="pwa-icon-192.png"><link rel="apple-touch-icon" href="pwa-icon-192.png"><script defer src="pwa-register.js"></script>\n'
+                      require(out[filename].count('</head>')==1,'PWA head missing')
+                      out[filename]=out[filename].replace('</head>',tags+'</head>',1)
+                      validate(filename,out[filename])
+              pwa_hash=hashlib.sha256()
+              for filename in pwa_files:
+                  path=home/filename
+                  require(path.is_file() and not path.is_symlink(),'Missing PWA file '+filename)
+                  pwa_hash.update(filename.encode()+b'\0'+path.read_bytes()+b'\0')
+              d=hashlib.sha256((digest(out)+pwa_hash.hexdigest()).encode()).hexdigest()
               marker=home/'.home-sync-published'
               marked=marker.read_text().strip() if marker.is_file() else ''
               changed=[n for n,s in out.items() if not (home/n).is_file() or (home/n).read_bytes()!=s.encode()]
@@ -252,6 +268,10 @@ jobs:
                       if re.fullmatch(r'(?:questions|[a-z0-9]+(?:-[a-z0-9]+)*-v[0-9]+(?:-[0-9]+)?)\.(?:js|css)',p.name):
                           s=p.read_text(); require(not FORBIDDEN.search(s),'Unsafe retained asset '+p.name)
                           shutil.copyfile(p,site/p.name)
+              for filename in pwa_files:
+                  target=site/filename
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copyfile(home/filename,target)
               if publish:
                   smoke(kind,site,v)
                   for name in changed: (home/name).write_text(out[name],encoding='utf-8')
